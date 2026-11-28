@@ -1,6 +1,8 @@
 // ══════════════════════════════════════════════════════════════
 //  Alter AI Backend — api/index.js
 //  Multi-key Groq rotation + per-user/guest slot isolation
+//  + Image generator: Cloudflare Workers AI FLUX (gratis) / Together
+//  env gratis: CF_ACCOUNT_ID + CF_API_TOKEN (+ CF_API_TOKEN_2 ...)
 //  + Syntax Mode (openai/gpt-oss-120b)
 // ══════════════════════════════════════════════════════════════
 //
@@ -17,11 +19,16 @@
 //  │  TAVILY_API_KEY        → web search (wajib)             │
 //  │  TAVILY_API_KEY_2      → Tavily key ke-2 (opsional)     │
 //  │                                                          │
-//  │  TOGETHER_API_KEY      → Image generator (FLUX), wajib    │
-//  │                          kalau fitur gambar dipakai      │
-//  │  TOGETHER_API_KEY_2    → Together key ke-2 (opsional)    │
-//  │  IMAGE_MODEL           → opsional, default                │
-//  │                          black-forest-labs/FLUX.1-schnell-Free
+//  │  CF_ACCOUNT_ID         → Image generator UTAMA (gratis) │
+//  │  CF_API_TOKEN          → Cloudflare Workers AI token      │
+//  │                          (izin: Workers AI · Read/Run)    │
+//  │  CF_API_TOKEN_2        → Cloudflare token ke-2 (opsional) │
+//  │                          dst. sampai CF_API_TOKEN_10      │
+//  │                                                          │
+//  │  TOGETHER_API_KEY      → Image generator CADANGAN         │
+//  │  TOGETHER_API_KEY_2    → Together key ke-2 (opsional)     │
+//  │  IMAGE_MODEL           → model Together (opsional)        │
+//  │                          default FLUX.1-schnell-Free      │
 //  │                                                          │
 //  │  API_TOKEN             → secret token (WAJIB untuk      │
 //  │                          keamanan). Set sembarang string │
@@ -76,7 +83,9 @@ function buildKeyPool(prefix) {
 const GROQ_KEYS        = buildKeyPool('GROQ_API_KEY');
 const GROQ_KEYS_SYNTAX = buildKeyPool('GROQ_API_KEY_SYNTAX'); // key khusus Syntax/GPT-OSS
 const TAVILY_KEYS      = buildKeyPool('TAVILY_API_KEY');
-const TOGETHER_KEYS    = buildKeyPool('TOGETHER_API_KEY');   // image generator
+const TOGETHER_KEYS    = buildKeyPool('TOGETHER_API_KEY');   // image generator cadangan
+const CF_ACCOUNT_ID    = process.env.CF_ACCOUNT_ID || null;  // Cloudflare Workers AI (gratis)
+const CF_TOKENS        = buildKeyPool('CF_API_TOKEN');       // image generator utama
 
 // ── Model alias map — frontend kirim alias, backend resolve ke model nyata ──
 // Ini menyembunyikan nama model asli dari source frontend
@@ -275,59 +284,80 @@ async function callGroq(messages, userSlot, model = MODEL_ALTERAI, attempt = 0) 
   return { status: 200, body: groqData, keyIdx: keyInfo.idx };
 }
 
-// ── Image generation (Together AI · FLUX) ──
+// ── Image generation: Cloudflare Workers AI (utama) + Together (cadangan) ──
 const IMAGE_MODEL      = process.env.IMAGE_MODEL || 'black-forest-labs/FLUX.1-schnell-Free';
 const IMAGE_MAX_PROMPT = 1000;
 
-async function generateImage(prompt, userSlot = 0) {
-  const pool = TOGETHER_KEYS;
-  if (pool.length === 0) {
-    return { status: 500, body: { error: 'TOGETHER_API_KEY belum diset di Vercel.' } };
-  }
-  for (let attempt = 0; attempt < pool.length; attempt++) {
-    const idx = (_globalCounter++ + userSlot + attempt) % pool.length;
-    const r = await fetch('https://api.together.xyz/v1/images/generations', {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${pool[idx]}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        model: IMAGE_MODEL,
-        prompt,
-        width: 1024,
-        height: 768,
-        steps: 4,
-        n: 1,
-        response_format: 'b64_json',
-      }),
-    });
+// Cloudflare Workers AI — FLUX.1 schnell (gratis: 10.000 neuron/hari)
+async function generateImageCloudflare(prompt, userSlot = 0) {
+  const tokens = CF_TOKENS;
+  const base = _globalCounter++ + userSlot;
+  for (let attempt = 0; attempt < tokens.length; attempt++) {
+    const idx = (base + attempt) % tokens.length;
+    const r = await fetch(
+      `https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/ai/run/@cf/black-forest-labs/flux-1-schnell`,
+      {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${tokens[idx]}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt, steps: 4 }),
+      }
+    );
     let json = {};
     try { json = await r.json(); } catch {}
     if (r.status === 429) {
-      console.log(`[AlterAI] image key#${idx + 1} rate limit — trying next key...`);
+      console.log(`[AlterAI] cf token#${idx + 1} rate limit — trying next...`);
       continue;
     }
-    if (!r.ok) {
-      console.error('[AlterAI] image provider error:', r.status, json);
+    if (!r.ok || json?.success === false) {
+      console.error('[AlterAI] cloudflare image error:', r.status, json);
       return {
         status: r.status >= 400 && r.status < 500 ? r.status : 502,
-        body: { error: json?.error?.message || `Image provider error (${r.status})` },
+        body: { error: json?.errors?.[0]?.message || `Image provider error (${r.status})` },
       };
     }
-    const item = json?.data?.[0];
-    if (item?.b64_json) {
-      return { status: 200, body: { image: { mime: 'image/png', b64: item.b64_json }, model: IMAGE_MODEL } };
-    }
-    if (item?.url) {
-      return { status: 200, body: { image: { url: item.url }, model: IMAGE_MODEL } };
-    }
+    const b64 = json?.result?.image || json?.image;
+    if (b64) return { status: 200, body: { image: { mime: 'image/jpeg', b64 }, model: 'flux-1-schnell (Cloudflare)' } };
     return { status: 502, body: { error: 'Provider tidak mengembalikan gambar.' } };
   }
   return {
     status: 429,
-    body: { error: '__RATE_LIMIT__', resetTime: '2m', message: 'Semua key image sedang overload. Coba lagi dalam 2 menit.' },
+    body: { error: '__RATE_LIMIT__', resetTime: 'besok', message: 'Kuota gambar gratis harian sudah habis. Coba lagi besok.' },
   };
+}
+
+// Together AI — cadangan
+async function generateImageTogether(prompt, userSlot = 0) {
+  const pool = TOGETHER_KEYS;
+  const base = _globalCounter++ + userSlot;
+  for (let attempt = 0; attempt < pool.length; attempt++) {
+    const idx = (base + attempt) % pool.length;
+    const r = await fetch('https://api.together.xyz/v1/images/generations', {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${pool[idx]}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: IMAGE_MODEL, prompt, width: 1024, height: 768, steps: 4, n: 1, response_format: 'b64_json' }),
+    });
+    let json = {};
+    try { json = await r.json(); } catch {}
+    if (r.status === 429) continue;
+    if (!r.ok) return { status: r.status >= 400 && r.status < 500 ? r.status : 502, body: { error: json?.error?.message || `Image provider error (${r.status})` } };
+    const item = json?.data?.[0];
+    if (item?.b64_json) return { status: 200, body: { image: { mime: 'image/png', b64: item.b64_json }, model: IMAGE_MODEL } };
+    if (item?.url) return { status: 200, body: { image: { url: item.url }, model: IMAGE_MODEL } };
+    return { status: 502, body: { error: 'Provider tidak mengembalikan gambar.' } };
+  }
+  return { status: 429, body: { error: '__RATE_LIMIT__', resetTime: '2m', message: 'Semua key image sedang overload. Coba lagi nanti.' } };
+}
+
+// Pilih provider: Cloudflare (gratis) kalau dikonfigurasi, kalau tidak Together
+async function generateImage(prompt, userSlot = 0) {
+  if (CF_ACCOUNT_ID && CF_TOKENS.length > 0) {
+    const out = await generateImageCloudflare(prompt, userSlot);
+    if (out.status !== 429 || TOGETHER_KEYS.length === 0) return out;
+    console.log('[AlterAI] Cloudflare habis — fallback ke Together');
+    return generateImageTogether(prompt, userSlot);
+  }
+  if (TOGETHER_KEYS.length > 0) return generateImageTogether(prompt, userSlot);
+  return { status: 500, body: { error: 'Image generator belum dikonfigurasi. Set CF_ACCOUNT_ID dan CF_API_TOKEN di Vercel.' } };
 }
 
 // ── Main handler ──
