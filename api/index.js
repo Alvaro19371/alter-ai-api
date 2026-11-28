@@ -17,6 +17,12 @@
 //  │  TAVILY_API_KEY        → web search (wajib)             │
 //  │  TAVILY_API_KEY_2      → Tavily key ke-2 (opsional)     │
 //  │                                                          │
+//  │  TOGETHER_API_KEY      → Image generator (FLUX), wajib    │
+//  │                          kalau fitur gambar dipakai      │
+//  │  TOGETHER_API_KEY_2    → Together key ke-2 (opsional)    │
+//  │  IMAGE_MODEL           → opsional, default                │
+//  │                          black-forest-labs/FLUX.1-schnell-Free
+//  │                                                          │
 //  │  API_TOKEN             → secret token (WAJIB untuk      │
 //  │                          keamanan). Set sembarang string │
 //  │                          panjang, lalu masukkan value    │
@@ -70,6 +76,7 @@ function buildKeyPool(prefix) {
 const GROQ_KEYS        = buildKeyPool('GROQ_API_KEY');
 const GROQ_KEYS_SYNTAX = buildKeyPool('GROQ_API_KEY_SYNTAX'); // key khusus Syntax/GPT-OSS
 const TAVILY_KEYS      = buildKeyPool('TAVILY_API_KEY');
+const TOGETHER_KEYS    = buildKeyPool('TOGETHER_API_KEY');   // image generator
 
 // ── Model alias map — frontend kirim alias, backend resolve ke model nyata ──
 // Ini menyembunyikan nama model asli dari source frontend
@@ -268,6 +275,61 @@ async function callGroq(messages, userSlot, model = MODEL_ALTERAI, attempt = 0) 
   return { status: 200, body: groqData, keyIdx: keyInfo.idx };
 }
 
+// ── Image generation (Together AI · FLUX) ──
+const IMAGE_MODEL      = process.env.IMAGE_MODEL || 'black-forest-labs/FLUX.1-schnell-Free';
+const IMAGE_MAX_PROMPT = 1000;
+
+async function generateImage(prompt, userSlot = 0) {
+  const pool = TOGETHER_KEYS;
+  if (pool.length === 0) {
+    return { status: 500, body: { error: 'TOGETHER_API_KEY belum diset di Vercel.' } };
+  }
+  for (let attempt = 0; attempt < pool.length; attempt++) {
+    const idx = (_globalCounter++ + userSlot + attempt) % pool.length;
+    const r = await fetch('https://api.together.xyz/v1/images/generations', {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${pool[idx]}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: IMAGE_MODEL,
+        prompt,
+        width: 1024,
+        height: 768,
+        steps: 4,
+        n: 1,
+        response_format: 'b64_json',
+      }),
+    });
+    let json = {};
+    try { json = await r.json(); } catch {}
+    if (r.status === 429) {
+      console.log(`[AlterAI] image key#${idx + 1} rate limit — trying next key...`);
+      continue;
+    }
+    if (!r.ok) {
+      console.error('[AlterAI] image provider error:', r.status, json);
+      return {
+        status: r.status >= 400 && r.status < 500 ? r.status : 502,
+        body: { error: json?.error?.message || `Image provider error (${r.status})` },
+      };
+    }
+    const item = json?.data?.[0];
+    if (item?.b64_json) {
+      return { status: 200, body: { image: { mime: 'image/png', b64: item.b64_json }, model: IMAGE_MODEL } };
+    }
+    if (item?.url) {
+      return { status: 200, body: { image: { url: item.url }, model: IMAGE_MODEL } };
+    }
+    return { status: 502, body: { error: 'Provider tidak mengembalikan gambar.' } };
+  }
+  return {
+    status: 429,
+    body: { error: '__RATE_LIMIT__', resetTime: '2m', message: 'Semua key image sedang overload. Coba lagi dalam 2 menit.' },
+  };
+}
+
 // ── Main handler ──
 export default async function handler(req, res) {
   const origin = req.headers['origin'] || '';
@@ -298,6 +360,23 @@ export default async function handler(req, res) {
   }
 
   const data = req.body;
+
+  // ── Image generation: body { type: 'image', prompt } ──
+  if (data?.type === 'image') {
+    const prompt = String(data.prompt || '').trim();
+    if (prompt.length < 2 || prompt.length > IMAGE_MAX_PROMPT) {
+      return res.status(400).json({ error: `Prompt harus 2–${IMAGE_MAX_PROMPT} karakter.` });
+    }
+    const slot = parseInt(req.headers['x-user-slot'], 10) || 0;
+    try {
+      const out = await generateImage(prompt, slot);
+      return res.status(out.status).json(out.body);
+    } catch (e) {
+      console.error('[AlterAI] image error:', e);
+      return res.status(500).json({ error: 'Gagal membuat gambar: ' + e.message });
+    }
+  }
+
   if (!data?.messages || !Array.isArray(data.messages))
     return res.status(400).json({ error: 'Invalid request body' });
 
