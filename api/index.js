@@ -368,6 +368,36 @@ async function generateImage(prompt, userSlot = 0) {
   return { status: 500, body: { error: 'Image generator belum dikonfigurasi. Set CF_ACCOUNT_ID dan CF_API_TOKEN di Vercel.' } };
 }
 
+// ── Frame check: baca header saja (tanpa body), tolak alamat lokal/privat ──
+async function checkFrameable(raw) {
+  let u;
+  try { u = new URL(raw); } catch { return { ok: false, reason: 'invalid' }; }
+  if (!/^https?:$/.test(u.protocol)) return { ok: false, reason: 'invalid' };
+  const h = u.hostname.toLowerCase();
+  if (h === 'localhost' || h.endsWith('.local') || h === '::1' || h === '0.0.0.0' ||
+      /^(127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)/.test(h)) {
+    return { ok: false, reason: 'private', host: h };
+  }
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 6000);
+    const r = await fetch(u.href, {
+      method: 'GET', redirect: 'follow', signal: ctrl.signal,
+      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; AlterAI-FrameCheck/1.0)', 'Accept': 'text/html,*/*;q=0.8' },
+    });
+    clearTimeout(timer);
+    try { r.body?.cancel(); } catch {}
+    const xfo = (r.headers.get('x-frame-options') || '').toUpperCase();
+    if (xfo.includes('DENY') || xfo.includes('SAMEORIGIN')) return { ok: false, reason: 'x-frame-options', host: u.hostname };
+    const csp = r.headers.get('content-security-policy') || '';
+    const fa = (csp.match(/frame-ancestors\s+([^;]+)/i) || [])[1];
+    if (fa && (/'none'|'self'/.test(fa) || !/\*|https?:/.test(fa))) return { ok: false, reason: 'csp', host: u.hostname };
+    return { ok: true, host: u.hostname };
+  } catch (e) {
+    return { ok: false, reason: 'unreachable', host: u.hostname };
+  }
+}
+
 // ── Main handler ──
 export default async function handler(req, res) {
   const origin = req.headers['origin'] || '';
@@ -413,6 +443,12 @@ export default async function handler(req, res) {
       console.error('[AlterAI] image error:', e);
       return res.status(500).json({ error: 'Gagal membuat gambar: ' + e.message });
     }
+  }
+
+  // ── Cek apakah sebuah URL boleh ditampilkan di dalam iframe (pane web) ──
+  if (data?.type === 'frame-check') {
+    const out = await checkFrameable(String(data.url || ''));
+    return res.status(200).json(out);
   }
 
   if (!data?.messages || !Array.isArray(data.messages))
