@@ -178,7 +178,7 @@ function needsSearch(text) {
 
 async function tavilySearch(query, userSlot = 0) {
   const apiKey = getTavilyKey(userSlot);
-  if (!apiKey) return null;
+  if (!apiKey) { console.error('[AlterAI] TAVILY: key belum diset (TAVILY_API_KEY di Vercel)'); return null; }
   try {
     const today = getTodayStr();
     const res = await fetch('https://api.tavily.com/search', {
@@ -195,7 +195,11 @@ async function tavilySearch(query, userSlot = 0) {
         exclude_domains: [],
       }),
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => '');
+      console.error('[AlterAI] TAVILY HTTP', res.status, errBody.slice(0, 300));
+      return null;
+    }
     const json = await res.json();
 
     const sources = [];
@@ -214,8 +218,12 @@ async function tavilySearch(query, userSlot = 0) {
         }
       });
     }
+    if (!out.trim()) console.log('[AlterAI] TAVILY: 0 hasil untuk:', query.slice(0, 120));
     return out.trim() ? { text: out.trim(), sources } : null;
-  } catch { return null; }
+  } catch (e) {
+    console.error('[AlterAI] TAVILY error:', e.message);
+    return null;
+  }
 }
 
 // ── Core: call Groq with auto-fallback on 429 ──
