@@ -441,28 +441,30 @@ async function checkFrameable(raw) {
 }
 
 // ── Main handler ──
+// ── Native macOS app: pakai X-App-Key (env APP_KEY di Vercel), bukan origin browser ──
+const APP_KEY = process.env.APP_KEY || '';
+
 export default async function handler(req, res) {
   const origin = req.headers['origin'] || '';
+  const appKey = req.headers['x-app-key'] || '';
+  const isNativeApp = !!APP_KEY && appKey === APP_KEY;
 
-  // ── CORS: hanya izinkan origin yang terdaftar ──
-  // Kalau buka dari file:// atau domain lain → origin tidak ada di whitelist
-  // → browser tidak dapat akses (blocked by CORS)
-  // Tambahan: cek secret token untuk blokir request non-browser juga
-  if (!ALLOWED_ORIGINS.has(origin)) {
-    // Jangan kasih info apa pun — cukup 403
-    return res.status(403).end();
+  if (!isNativeApp) {
+    // ── CORS: hanya izinkan origin yang terdaftar (browser) ──
+    if (!ALLOWED_ORIGINS.has(origin)) {
+      return res.status(403).end();
+    }
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
   }
-
-  res.setHeader('Access-Control-Allow-Origin', origin);
-  res.setHeader('Vary', 'Origin');
   res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-User-Slot, X-Call-Count, X-API-Token');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-User-Slot, X-Call-Count, X-API-Token, X-App-Key');
 
   if (req.method === 'OPTIONS') return res.status(204).end();
   if (req.method !== 'POST') return res.status(405).end();
 
-  // ── Secret token check — blokir curl/Postman/script langsung ──
-  if (API_TOKEN) {
+  // ── Secret token check (web) — app native diverifikasi lewat X-App-Key ──
+  if (!isNativeApp && API_TOKEN) {
     const sentToken = req.headers['x-api-token'] || '';
     if (sentToken !== API_TOKEN) {
       return res.status(401).end(); // jangan kasih info error
