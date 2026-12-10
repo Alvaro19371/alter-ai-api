@@ -368,6 +368,48 @@ async function generateImage(prompt, userSlot = 0) {
   return { status: 500, body: { error: 'Image generator belum dikonfigurasi. Set CF_ACCOUNT_ID dan CF_API_TOKEN di Vercel.' } };
 }
 
+// ── Reader: Tavily Extract → teks halaman (dibatasi panjangnya) ──
+function isPrivateHost(h) {
+  h = (h || '').toLowerCase();
+  return h === 'localhost' || h.endsWith('.local') || h === '::1' || h === '0.0.0.0' ||
+    /^(127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)/.test(h);
+}
+async function readerExtract(raw, userSlot = 0) {
+  let u;
+  try { u = new URL(raw); } catch { return { ok: false, reason: 'invalid' }; }
+  if (!/^https?:$/.test(u.protocol)) return { ok: false, reason: 'invalid' };
+  if (isPrivateHost(u.hostname)) return { ok: false, reason: 'private', host: u.hostname };
+  const apiKey = getTavilyKey(userSlot);
+  if (!apiKey) { console.error('[AlterAI] READER: TAVILY key belum diset'); return { ok: false, reason: 'unavailable', host: u.hostname }; }
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 20000);
+    const res = await fetch('https://api.tavily.com/extract', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` },
+      body: JSON.stringify({ urls: [u.href], api_key: apiKey, extract_depth: 'basic', format: 'markdown' }),
+      signal: ctrl.signal,
+    });
+    clearTimeout(timer);
+    if (!res.ok) {
+      const t = await res.text().catch(() => '');
+      console.error('[AlterAI] READER HTTP', res.status, t.slice(0, 300));
+      return { ok: false, reason: 'unavailable', host: u.hostname };
+    }
+    const json = await res.json();
+    const item = json?.results?.[0];
+    const content = (item?.raw_content || '').trim();
+    if (!content) {
+      console.log('[AlterAI] READER: kosong untuk', u.href);
+      return { ok: false, reason: 'empty', host: u.hostname };
+    }
+    return { ok: true, host: u.hostname, url: u.href, content: content.slice(0, 40000), truncated: content.length > 40000 };
+  } catch (e) {
+    console.error('[AlterAI] READER error:', e.message);
+    return { ok: false, reason: 'unreachable', host: u.hostname };
+  }
+}
+
 // ── Frame check: baca header saja (tanpa body), tolak alamat lokal/privat ──
 async function checkFrameable(raw) {
   let u;
@@ -443,6 +485,13 @@ export default async function handler(req, res) {
       console.error('[AlterAI] image error:', e);
       return res.status(500).json({ error: 'Gagal membuat gambar: ' + e.message });
     }
+  }
+
+  // ── Reader view: ambil isi halaman lewat Tavily Extract (tidak ada fetch langsung dari server kita) ──
+  if (data?.type === 'reader') {
+    const slot = parseInt(req.headers['x-user-slot'], 10) || 0;
+    const out = await readerExtract(String(data.url || ''), slot);
+    return res.status(200).json(out);
   }
 
   // ── Cek apakah sebuah URL boleh ditampilkan di dalam iframe (pane web) ──
