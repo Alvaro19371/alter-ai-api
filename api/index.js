@@ -82,6 +82,10 @@ function buildKeyPool(prefix) {
 
 const GROQ_KEYS        = buildKeyPool('GROQ_API_KEY');
 const GROQ_KEYS_SYNTAX = buildKeyPool('GROQ_API_KEY_SYNTAX'); // key khusus Syntax/GPT-OSS
+// ── Gemini 4 Hydrogen: PRIMARY untuk model 'alterai' (free tier Gemini API) ──
+const GEMINI_KEYS  = buildKeyPool('GEMINI_API_KEY');
+const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-4-hydrogen';
+const GEMINI_URL   = 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions';
 const TAVILY_KEYS      = buildKeyPool('TAVILY_API_KEY');
 const TOGETHER_KEYS    = buildKeyPool('TOGETHER_API_KEY');   // image generator cadangan
 const CF_ACCOUNT_ID    = process.env.CF_ACCOUNT_ID || null;  // Cloudflare Workers AI (gratis)
@@ -224,6 +228,68 @@ async function tavilySearch(query, userSlot = 0) {
     console.error('[AlterAI] TAVILY error:', e.message);
     return null;
   }
+}
+
+// ── Gemini primary + fallback ke Groq ──
+// Saat kena limit, Gemini di-cooldown; request memakai Groq selama itu.
+// Setelah cooldown lewat, request berikutnya mencoba Gemini lagi (otomatis balik).
+let _geminiCooldownUntil = 0; // epoch ms
+let _geminiCounter = 0;
+
+function geminiAvailable() {
+  return GEMINI_KEYS.length > 0 && Date.now() >= _geminiCooldownUntil;
+}
+
+// Kuota harian Gemini reset tengah malam Pacific ≈ 08:00 UTC
+function nextGeminiDailyReset() {
+  const now = new Date();
+  const t = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 8, 0, 0));
+  if (t.getTime() <= now.getTime()) t.setUTCDate(t.getUTCDate() + 1);
+  return t.getTime();
+}
+
+function isGeminiLimitError(status, msg) {
+  return status === 429 || /quota|rate.?limit|resource_exhausted/i.test(msg || '');
+}
+
+async function callGemini(messages, userSlot) {
+  const start = (_geminiCounter++ + userSlot) % GEMINI_KEYS.length;
+  let lastErr = null;
+
+  for (let i = 0; i < GEMINI_KEYS.length; i++) {
+    const idx = (start + i) % GEMINI_KEYS.length;
+    let res, data;
+    try {
+      res = await fetch(GEMINI_URL, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${GEMINI_KEYS[idx]}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ model: GEMINI_MODEL, messages, max_tokens: 8192, temperature: 0.7 }),
+      });
+      data = await res.json().catch(() => ({}));
+    } catch (e) {
+      lastErr = { status: 0, msg: e.message };
+      continue;
+    }
+    if (res.ok && data.choices?.length) {
+      return { ok: true, body: data, keyIdx: idx };
+    }
+    const msg = data?.error?.message || `HTTP ${res.status}`;
+    lastErr = { status: res.status, msg };
+    // Error selain limit (mis. 400 / 5xx): jangan coba key lain, langsung fallback
+    if (!isGeminiLimitError(res.status, msg)) break;
+  }
+
+  if (lastErr && isGeminiLimitError(lastErr.status, lastErr.msg)) {
+    const daily = /per.?day|daily/i.test(lastErr.msg);
+    _geminiCooldownUntil = daily ? nextGeminiDailyReset() : Date.now() + 2 * 60 * 1000;
+    console.log(`[AlterAI] Gemini kena limit → Groq dulu sampai ${new Date(_geminiCooldownUntil).toISOString()}`);
+  } else {
+    console.log('[AlterAI] Gemini error → Groq untuk request ini:', lastErr?.status, String(lastErr?.msg || '').slice(0, 200));
+  }
+  return { ok: false, status: lastErr?.status, msg: lastErr?.msg };
 }
 
 // ── Core: call Groq with auto-fallback on 429 ──
@@ -561,7 +627,15 @@ export default async function handler(req, res) {
 
   // ── Call Groq with auto key rotation ──
   try {
-    const result = await callGroq(groqMessages, userSlot, resolvedModel);
+    let result = null;
+    if (resolvedModel === MODEL_ALTERAI && geminiAvailable()) {
+      const g = await callGemini(groqMessages, userSlot);
+      if (g.ok) result = { status: 200, body: g.body, keyIdx: g.keyIdx, provider: 'gemini' };
+    }
+    if (!result) {
+      const r = await callGroq(groqMessages, userSlot, resolvedModel);
+      result = { ...r, provider: 'groq' };
+    }
 
     if (result.status !== 200) {
       // Semua key kena rate limit
@@ -579,6 +653,7 @@ export default async function handler(req, res) {
       ...result.body,
       sources: searchSources,
       // Debug info (bisa dihapus di production)
+      _provider: result.provider || 'groq',
       _keyUsed: result.keyIdx + 1,
       _totalKeys: GROQ_KEYS.length,
     });
