@@ -94,7 +94,9 @@ const CF_TOKENS        = buildKeyPool('CF_API_TOKEN');       // image generator 
 // ── Model alias map — frontend kirim alias, backend resolve ke model nyata ──
 // Ini menyembunyikan nama model asli dari source frontend
 const MODEL_MAP = {
-  'alterai':   'qwen/qwen3.8-27b',
+  'nexus':     'qwen/qwen3.8-27b',   // AlterY NEXUS → Groq saja
+  'code':      'qwen/qwen3.8-27b',   // AlterY CODE → Gemini 4 Hydrogen (Groq sebagai cadangan)
+  'alterai':   'qwen/qwen3.8-27b',   // alias lama = NEXUS
   'logic-one': 'openai/gpt-oss-120b',
 };
 const MODEL_ALTERAI = MODEL_MAP['alterai'];
@@ -230,6 +232,14 @@ async function tavilySearch(query, userSlot = 0) {
   }
 }
 
+// ── Effort: low → extra. Mengatur panjang jawaban, temperature, dan seberapa dalam AI berpikir ──
+const EFFORT_PROFILE = {
+  low:    { maxTokens: 2048,  temperature: 0.5, geminiEffort: 'low',    hint: 'Jawab singkat dan langsung ke inti, tanpa penjelasan panjang.' },
+  medium: { maxTokens: 8192,  temperature: 0.7, geminiEffort: 'medium', hint: null },
+  high:   { maxTokens: 12288, temperature: 0.7, geminiEffort: 'high',   hint: 'Pikirkan dengan teliti langkah demi langkah sebelum menjawab, lalu periksa kembali jawabanmu.' },
+  extra:  { maxTokens: 16384, temperature: 0.6, geminiEffort: 'high',   hint: 'Lakukan analisis paling mendalam: pertimbangkan beberapa sudut pandang, cek kasus tepi, dan verifikasi setiap klaim sebelum menjawab.' },
+};
+
 // ── Gemini primary + fallback ke Groq ──
 // Saat kena limit, Gemini di-cooldown; request memakai Groq selama itu.
 // Setelah cooldown lewat, request berikutnya mencoba Gemini lagi (otomatis balik).
@@ -252,7 +262,7 @@ function isGeminiLimitError(status, msg) {
   return status === 429 || /quota|rate.?limit|resource_exhausted/i.test(msg || '');
 }
 
-async function callGemini(messages, userSlot) {
+async function callGemini(messages, userSlot, opts = {}) {
   const start = (_geminiCounter++ + userSlot) % GEMINI_KEYS.length;
   let lastErr = null;
 
@@ -266,7 +276,12 @@ async function callGemini(messages, userSlot) {
           'Authorization': `Bearer ${GEMINI_KEYS[idx]}`,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ model: GEMINI_MODEL, messages, max_tokens: 8192, temperature: 0.7 }),
+        body: JSON.stringify({
+          model: GEMINI_MODEL, messages,
+          max_tokens: opts.maxTokens || 8192,
+          temperature: opts.temperature ?? 0.7,
+          ...(opts.geminiEffort ? { reasoning_effort: opts.geminiEffort } : {}),
+        }),
       });
       data = await res.json().catch(() => ({}));
     } catch (e) {
@@ -293,7 +308,7 @@ async function callGemini(messages, userSlot) {
 }
 
 // ── Core: call Groq with auto-fallback on 429 ──
-async function callGroq(messages, userSlot, model = MODEL_ALTERAI, attempt = 0) {
+async function callGroq(messages, userSlot, model = MODEL_ALTERAI, attempt = 0, opts = {}) {
   // Pilih key pool: Syntax model punya pool sendiri (kalau diset), fallback ke pool utama
   const isLogicOne = model === MODEL_LOGIC;
   const pool = (isLogicOne && GROQ_KEYS_SYNTAX.length > 0) ? GROQ_KEYS_SYNTAX : GROQ_KEYS;
@@ -329,8 +344,8 @@ async function callGroq(messages, userSlot, model = MODEL_ALTERAI, attempt = 0) 
     body: JSON.stringify({
       model,
       messages,
-      max_tokens: 8192,
-      temperature: isLogicOne ? 0.4 : 0.7,
+      max_tokens: opts.maxTokens || 8192,
+      temperature: opts.temperature ?? (isLogicOne ? 0.4 : 0.7),
     }),
   });
 
@@ -349,7 +364,7 @@ async function callGroq(messages, userSlot, model = MODEL_ALTERAI, attempt = 0) 
     // Rate limit → auto-fallback ke key berikutnya
     if (groqRes.status === 429 || errType === 'tokens' || errMsg.includes('rate_limit')) {
       console.log(`[AlterAI] Key #${keyInfo.idx + 1} hit rate limit — trying next key...`);
-      return callGroq(messages, userSlot, model, attempt + 1);
+      return callGroq(messages, userSlot, model, attempt + 1, opts);
     }
 
     return { status: 500, body: { error: errMsg || 'Groq API error' } };
@@ -576,7 +591,9 @@ export default async function handler(req, res) {
   const userSlot = rawSlot ? (parseInt(rawSlot, 10) || 0) : 0;
 
   // ── Resolve model via alias map — frontend kirim alias, bukan nama asli ──
-  const alias = data.model || 'alterai';
+  const alias = data.model || 'nexus';
+  const effortKey = EFFORT_PROFILE[data.effort] ? data.effort : 'medium';
+  const effort = EFFORT_PROFILE[effortKey];
   const resolvedModel = MODEL_MAP[alias] || MODEL_ALTERAI;
   if (!MODEL_MAP[alias]) {
     console.warn(`[AlterAI] Unknown model alias "${alias}", fallback to alterai`);
@@ -625,15 +642,22 @@ export default async function handler(req, res) {
     return { role: m.role, content: m.content };
   });
 
+  // ── Effort: tambahkan instruksi ke system prompt ──
+  if (effort.hint) {
+    const sysIdx = groqMessages.findIndex(m => m.role === 'system');
+    if (sysIdx >= 0) groqMessages[sysIdx] = { ...groqMessages[sysIdx], content: groqMessages[sysIdx].content + '\n\n' + effort.hint };
+    else groqMessages.unshift({ role: 'system', content: effort.hint });
+  }
+
   // ── Call Groq with auto key rotation ──
   try {
     let result = null;
-    if (resolvedModel === MODEL_ALTERAI && geminiAvailable()) {
-      const g = await callGemini(groqMessages, userSlot);
+    if (alias === 'code' && geminiAvailable()) {
+      const g = await callGemini(groqMessages, userSlot, effort);
       if (g.ok) result = { status: 200, body: g.body, keyIdx: g.keyIdx, provider: 'gemini' };
     }
     if (!result) {
-      const r = await callGroq(groqMessages, userSlot, resolvedModel);
+      const r = await callGroq(groqMessages, userSlot, resolvedModel, 0, effort);
       result = { ...r, provider: 'groq' };
     }
 
